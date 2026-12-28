@@ -24,7 +24,7 @@ NexShare does **not** support uploading from client devices.
 | File | Purpose |
 |---|---|
 | `dragon_share_server.py` | Backend and HTTP server |
-| `index.html` | Web interface |
+| `server.html` | Web interface |
 | `start_windows.bat` | Windows launcher |
 | `start_kali.sh` | Kali Linux launcher |
 
