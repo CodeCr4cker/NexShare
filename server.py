@@ -1,12 +1,13 @@
+# Copyright (c) 2026 NexShare. All rights reserved.
 """
-DRAGON SHARE - host-controlled LAN file sharing server.
+NexShare - host-controlled LAN file sharing server.
 
 Only items explicitly approved by the host are reachable by clients.
 Clients never send or receive filesystem paths; they use opaque IDs.
 """
 
 import argparse
-import errno
+import atexit
 import base64
 import signal
 import stat
@@ -18,6 +19,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import socket
 import sys
 import threading
@@ -28,7 +30,7 @@ from http import HTTPStatus
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, unquote, quote
 
-APP_NAME = "DRAGON SHARE"
+APP_NAME = "NexShare"
 DEFAULT_PORT = 8789
 INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.html")
 if not os.path.isfile(INDEX_FILE):  # browsers rename repeat downloads
@@ -48,6 +50,7 @@ SHARES = {}
 TOKEN = secrets.token_urlsafe(24)
 STARTED = time.time()
 ALLOW_REMOTE_HOST_MGMT = False  # set with --allow-remote-host
+TUNNEL = None  # TunnelManager, created in main()
 
 
 # ---------- path helpers ----------
@@ -190,13 +193,14 @@ def is_localhost(addr):
 
 
 def host_authorized(handler):
-    """Host mgmt requires the startup token. Localhost is also allowed only with token."""
+    """Host controls need the startup token AND a direct local connection.
+    Requests that came through the tunnel or any proxy are refused, even with the token."""
     provided = handler.headers.get("X-Host-Token", "")
     if not secrets.compare_digest(provided.encode(), TOKEN.encode()):
         return False
-    if not ALLOW_REMOTE_HOST_MGMT and not is_localhost(handler.client_address[0]):
+    if request_via_tunnel(handler):
         return False
-    return True
+    return ALLOW_REMOTE_HOST_MGMT or is_localhost(handler.client_address[0])
 
 
 PICK_SCRIPT = """
@@ -210,7 +214,7 @@ if sys.argv[1] == 'folder':
         if not p: break
         out.append(p)
 else:
-    out = list(fd.askopenfilenames(title='DRAGON SHARE - choose files'))
+    out = list(fd.askopenfilenames(title='NexShare - choose files'))
 print(json.dumps(out))
 """
 
@@ -277,10 +281,411 @@ def content_disposition(name):
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, errors='replace')}"
 
 
+# ---------- host / origin trust ----------
+
+PROXY_HEADERS = ("CF-Ray", "CF-Connecting-IP", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded")
+_LOCAL_IP_CACHE = (0.0, frozenset())
+
+
+def hostname_of(host_header):
+    """Lowercase hostname from a Host header value, without port. None if malformed."""
+    try:
+        name = (urlparse("//" + host_header).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return None
+    return name or None
+
+
+def local_ip_set():
+    """This machine's IPv4 addresses, cached for 30 seconds."""
+    global _LOCAL_IP_CACHE
+    ts, ips = _LOCAL_IP_CACHE
+    if time.time() - ts > 30:
+        ips = frozenset(local_ips())
+        _LOCAL_IP_CACHE = (time.time(), ips)
+    return ips
+
+
+def request_via_tunnel(handler):
+    """True when the request came through a reverse proxy or the Cloudflare tunnel.
+
+    The tunnel connector talks to us from 127.0.0.1, so the client address alone
+    cannot tell a public visitor from the host. Any proxy header, or the live tunnel
+    hostname, marks the request as remote. Spoofing these headers only makes a
+    request more restricted, never less.
+    """
+    if any(handler.headers.get(h) for h in PROXY_HEADERS):
+        return True
+    host = hostname_of(handler.headers.get("Host") or "")
+    live = TUNNEL.active_host() if TUNNEL else None
+    return bool(live) and host == live
+
+
+def host_is_trusted(handler):
+    """Allow only: localhost, this PC's own hostname and addresses, and the one live
+    tunnel hostname. Browser Origin, when sent, must match that same host and port
+    (https only for the tunnel). Any other Host is refused, which blocks DNS rebinding."""
+    host_hdr = handler.headers.get("Host")
+    origin = handler.headers.get("Origin")
+    if not host_hdr:
+        return origin is None
+    try:
+        parsed = urlparse("//" + host_hdr)
+        name = (parsed.hostname or "").rstrip(".").lower()
+        host_port = parsed.port
+    except ValueError:
+        return False
+    if not name:
+        return False
+
+    live = TUNNEL.active_host() if TUNNEL else None
+    via_tunnel = bool(live) and name == live
+    if not via_tunnel:
+        me = socket.gethostname().lower().rstrip(".")
+        allowed_names = {"localhost", me, me + ".local"}
+        try:
+            ip = ipaddress.ip_address(name)
+            ok_host = ip.is_loopback or name in local_ip_set()
+        except ValueError:
+            ok_host = name in allowed_names
+        if not ok_host:
+            return False
+
+    if origin is not None:
+        try:
+            po = urlparse(origin)
+            origin_host = (po.hostname or "").rstrip(".").lower()
+            origin_port = po.port
+        except ValueError:
+            return False
+        if po.scheme not in ("http", "https") or origin_host != name:
+            return False
+        if via_tunnel and po.scheme != "https":
+            return False
+        default = 443 if po.scheme == "https" else 80
+        if (origin_port or default) != (host_port or default):
+            return False
+    return True
+
+
+# ---------- Cloudflare Quick Tunnel ----------
+
+CLOUDFLARED_PATHS = (r"C:\cloudflared\cloudflared.exe",)
+TUNNEL_URL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tunnel_url.txt")
+TRYCLOUDFLARE_RE = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)\b", re.IGNORECASE)
+REGISTERED_RE = re.compile(r"Registered tunnel connection")
+ERROR_RE = re.compile(r"\b(ERR|ERROR|FTL|FATAL)\b")
+RETRY_BASE = 3        # first reconnect waits this many seconds
+RETRY_MAX = 60        # backoff never exceeds this
+URL_TIMEOUT = 60      # seconds to wait for cloudflared to print a public URL
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200  # keeps Ctrl+C from reaching cloudflared directly
+
+_console_lock = threading.Lock()
+
+
+def say(msg):
+    """Print from any thread without interleaving lines."""
+    with _console_lock:
+        print(msg, flush=True)
+
+
+def find_cloudflared():
+    """cloudflared at the configured Windows path first, then anything on PATH."""
+    for candidate in CLOUDFLARED_PATHS:
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("cloudflared")
+
+
+def remove_url_file():
+    try:
+        os.remove(TUNNEL_URL_FILE)
+    except OSError:
+        pass
+
+
+def _die_with_parent():
+    """Linux: ask the kernel to SIGTERM cloudflared if NexShare dies, even by kill -9.
+    Runs in the child just before exec. Silently skipped if unavailable."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG = 1
+    except Exception:
+        pass
+
+
+class KillOnCloseJob:
+    """Windows only. A Job Object with KILL_ON_JOB_CLOSE: when this Python process
+    exits for any reason, even a crash or closed console window, Windows kills
+    cloudflared. Uses ctypes from the standard library. Off on other platforms,
+    where stop() terminates the child explicitly."""
+
+    def __init__(self):
+        self.k32 = None
+        self.handle = None
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class BASIC(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                            ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD),
+                            ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t),
+                            ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t),
+                            ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class IO(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+            class EXT(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", BASIC), ("IoInfo", IO),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = EXT()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                return
+            self.k32, self.handle = k32, job
+        except Exception:
+            self.k32, self.handle = None, None
+
+    def assign(self, proc):
+        if not self.handle:
+            return False
+        try:
+            return bool(self.k32.AssignProcessToJobObject(self.handle, int(proc._handle)))
+        except Exception:
+            return False
+
+    def close(self):
+        if self.handle:
+            try:
+                self.k32.CloseHandle(self.handle)  # closing kills any process still in the job
+            except Exception:
+                pass
+            self.handle = None
+
+
+class TunnelManager:
+    """Runs `cloudflared tunnel --url` in the background and keeps it running.
+
+    The hostname printed by cloudflared is the only tunnel hostname the request
+    validator trusts. It is set when a URL is issued and cleared the moment the
+    process exits, so an old URL is never accepted or shown as active.
+    """
+
+    def __init__(self, local_url, enabled=True):
+        self.local_url = local_url
+        self.enabled = enabled
+        self.binary = None
+        self.status = "disabled" if not enabled else "connecting"
+        self.retry_in = None
+        self.host = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._stopped = False
+        self._thread = None
+        self._proc = None
+        self._got_url = False
+        self._last_error = ""
+        self._job = KillOnCloseJob()
+
+    # ---- state ----
+    def _set(self, status, detail, retry_in=None):
+        with self._lock:
+            self.status, self.retry_in = status, retry_in
+        if status == "connected":
+            say(f"[OK] Public server connected: {detail}")
+        else:
+            say(f"[tunnel] {status.upper()}: {detail}")
+
+    def active_host(self):
+        with self._lock:
+            return self.host
+
+    def public_status(self):
+        """What the frontend may see. Never includes paths, tokens or error text."""
+        with self._lock:
+            live = self.status == "connected" and self.host
+            return {"status": self.status,
+                    "url": f"https://{self.host}" if live else None,
+                    "retry_in": self.retry_in}
+
+    # ---- lifecycle ----
+    def start(self):
+        if not self.enabled:
+            return self._set("disabled", "started with --no-tunnel")
+        if self._thread and self._thread.is_alive():
+            return  # one supervisor and one cloudflared process at a time
+        remove_url_file()  # never leave a previous session's URL on disk
+        self.binary = find_cloudflared()
+        if not self.binary:
+            self.status = "unavailable"
+            return self._set("unavailable",
+                             "cloudflared.exe not found (checked C:\\cloudflared\\cloudflared.exe and PATH). "
+                             "Local access still works.")
+        self._thread = threading.Thread(target=self._supervise, name="cloudflared", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            self._kill(proc)
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=10)
+        self._clear_url()
+        self._job.close()
+        if self._thread:
+            self._set("offline", "tunnel stopped")
+
+    def _supervise(self):
+        failures = 0
+        while not self._stop.is_set():
+            self._set("connecting", "starting cloudflared")
+            got_url = self._run_once()
+            if self._stop.is_set():
+                break
+            if got_url:
+                failures = 0  # it was working, so restart quickly
+            delay = min(RETRY_MAX, RETRY_BASE * 2 ** failures)
+            failures += 1
+            reason = self._last_error or "tunnel stopped"
+            self._set("reconnecting", f"{reason}. Retrying in {delay}s", retry_in=delay)
+            if self._stop.wait(delay):
+                break
+
+    def _run_once(self):
+        """Run one cloudflared process until it exits. Returns True if it issued a URL."""
+        self._got_url = False
+        self._last_error = ""
+        cmd = [self.binary, "tunnel", "--no-autoupdate", "--url", self.local_url]
+        flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+        try:
+            preexec = _die_with_parent if sys.platform.startswith("linux") else None
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    errors="replace", bufsize=1, creationflags=flags,
+                                    preexec_fn=preexec)
+        except OSError as e:
+            self._last_error = f"could not start cloudflared ({e.strerror or e})"
+            return False
+        self._proc = proc
+        self._job.assign(proc)
+        reader = threading.Thread(target=self._read_output, args=(proc,), daemon=True)
+        reader.start()
+        started = time.time()
+        try:
+            while not self._stop.is_set():
+                try:
+                    code = proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    if not self._got_url and time.time() - started > URL_TIMEOUT:
+                        self._last_error = f"cloudflared gave no public URL within {URL_TIMEOUT}s"
+                        break
+                    continue
+                self._last_error = self._last_error or f"cloudflared exited (code {code})"
+                break
+        finally:
+            self._kill(proc)
+            self._proc = None
+            self._clear_url()
+            reader.join(timeout=3)
+        return self._got_url
+
+    def _read_output(self, proc):
+        """Reads cloudflared's output so the process never blocks on a full pipe."""
+        try:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                m = TRYCLOUDFLARE_RE.search(line)
+                if m:
+                    self._activate(m.group(1).lower())
+                elif REGISTERED_RE.search(line):
+                    with self._lock:
+                        host, status = self.host, self.status
+                    if host and status != "connected":
+                        self._set("connected", f"https://{host}")
+                elif ERROR_RE.search(line):
+                    self._last_error = line[-300:]
+                    say(f"[cloudflared] {line[-300:]}")
+        except (OSError, ValueError):
+            pass  # pipe closed while stopping
+
+    def _activate(self, host):
+        with self._lock:
+            if self.host == host:
+                return
+            self.host = host
+            self._got_url = True
+        try:
+            tmp = TUNNEL_URL_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(f"https://{host}\n")
+            os.replace(tmp, TUNNEL_URL_FILE)
+        except OSError as e:
+            say(f"[tunnel] could not write tunnel_url.txt: {e.strerror or e}")
+        self._set("connecting", f"public URL issued: https://{host} (waiting for Cloudflare to register it)")
+
+    def _clear_url(self):
+        with self._lock:
+            self.host = None
+        remove_url_file()
+
+    def _kill(self, proc):
+        if proc.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                # /T also stops anything cloudflared started, which a plain kill would leave behind
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=15)
+            else:
+                proc.terminate()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.SubprocessError:
+                pass
+
+
 # ---------- HTTP handler ----------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "DragonShare/1.1"
+    server_version = "NexShare/1.2"
     sys_version = ""
     timeout = 60
 
@@ -288,7 +693,12 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+        """Suppressed: routine request lines are noise. Errors are reported by log_request."""
+
+    def log_request(self, code="-", size="-"):
+        """Print only server-side failures (5xx), so real problems stay visible."""
+        if str(code).startswith("5"):
+            sys.stderr.write("[%s] server error %s on %s\n" % (time.strftime("%H:%M:%S"), code, self.path))
 
     def send_json(self, code, obj):
         body = json.dumps(obj).encode()
@@ -333,27 +743,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def valid_host(self):
-        """Block DNS rebinding and cross-site POSTs."""
-        host = self.headers.get("Host")
-        if host is None:  # non-browser HTTP/1.0 client
-            return self.headers.get("Origin") is None
-        try:
-            name = (urlparse("//" + host).hostname or "").rstrip(".")
-        except ValueError:
-            return False
-        me = socket.gethostname().lower()
-        if name not in ("localhost", me, me + ".local"):
-            try:
-                ipaddress.ip_address(name)
-            except ValueError:
-                return False
-        origin = self.headers.get("Origin")
-        return self.command != "POST" or origin is None or origin.lower() == "http://" + host.lower()
+        """Host and Origin must name this PC, its loopback, or the live tunnel hostname."""
+        return host_is_trusted(self)
 
     def guard(self, route):
         try:
             if not self.valid_host():
-                return self.send_json(403, {"error": "untrusted Host or Origin; use the server's IP address"})
+                return self.send_json(403, {"error": "untrusted Host or Origin. Open NexShare at http://localhost:%d or via the current public link" % self.server.server_address[1]})
             route()
         except (ConnectionError, TimeoutError):
             self.close_connection = True
@@ -377,6 +773,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_browse(p[len("/api/browse/"):])
         if p == "/api/state":
             return self.api_state()
+        if p == "/api/tunnel":
+            return self.api_tunnel()
         if p.startswith("/api/file/"):
             return self.api_file(p[len("/api/file/"):], url.query)
         if p.startswith("/api/"):
@@ -387,19 +785,22 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             snapshot = [dict(s) for s in SHARES.values()]
         shares = [public_share(s) for s in snapshot]
-        # Clients receive no paths: strip root.
-        clients = []
-        for s in shares:
-            c = {k: v for k, v in s.items()}
-            clients.append(c)
-        ips = local_ips()
+        remote = request_via_tunnel(self)
+        # Clients receive no paths. Public (tunnel) visitors also get no LAN addresses.
+        ips = [] if remote else local_ips()
         self.send_json(200, {
             "app": APP_NAME, "port": self.server.server_address[1],
             "server_ips": ips, "uptime": int(time.time() - STARTED),
             "sharing_enabled": any(s["enabled"] for s in shares),
-            "shares": [s for s in clients if s["enabled"]],
-            "host_mode": is_localhost(self.client_address[0]),
+            "shares": [s for s in shares if s["enabled"]],
+            "host_mode": not remote and is_localhost(self.client_address[0]),
         })
+
+    def api_tunnel(self):
+        """Public link status. Carries only the status, the URL when live, and a retry delay."""
+        if TUNNEL is None:
+            return self.send_json(200, {"status": "disabled", "url": None, "retry_in": None})
+        self.send_json(200, TUNNEL.public_status())
 
     def lookup(self, item_id):
         sid, _, token = item_id.partition(".")
@@ -511,8 +912,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": "not found"})
         if not host_authorized(self):
             ok = secrets.compare_digest(self.headers.get("X-Host-Token", "").encode(), TOKEN.encode())
-            return self.send_json(403, {"error": "host controls only work from http://localhost on the server PC"
-                                        if ok else "wrong or missing host token"})
+            if ok and request_via_tunnel(self):
+                msg = "host controls are not available through the public link; use http://localhost on the server PC"
+            else:
+                msg = ("host controls only work from http://localhost on the server PC"
+                       if ok else "wrong or missing host token")
+            return self.send_json(403, {"error": msg})
         try:
             body = self.read_json()
         except (ValueError, OSError, RecursionError):
@@ -674,67 +1079,96 @@ def run_manual_console():
             print("unknown command")
 
 
+def port_answering(port):
+    """True if something already accepts connections on this port on this PC."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def print_banner(port, ips, tunnel_enabled):
+    bar = "=" * 40
+    say(bar)
+    say("          NEXSHARE SERVER")
+    say(bar)
+    say("")
+    say(f"[OK] Local server connected: http://localhost:{port}")
+    say("")
+    say("LOCAL ACCESS:")
+    say(f"http://localhost:{port}")
+    for ip in ips:
+        say(f"http://{ip}:{port}   (other devices on your network)")
+    say("")
+    say("PUBLIC ACCESS:")
+    say("starting Cloudflare Tunnel..." if tunnel_enabled else "disabled (--no-tunnel)")
+    say("")
+    say("Host token (paste it on the Host tab, this PC only):")
+    say(f"  {TOKEN}")
+    say("Security: LAN and public access are NOT authentication. Anyone who can reach")
+    say("the address can download the items you approved. The public link is an")
+    say("experimental Cloudflare Quick Tunnel, not a production security guarantee.")
+    say("")
+    say("Press CTRL+C to stop NexShare.")
+    say(bar)
+    say("Copyright (c) 2026 NexShare. All rights reserved.")
+
+
 def main():
-    global ALLOW_REMOTE_HOST_MGMT
-    ap = argparse.ArgumentParser(description="DRAGON SHARE host-controlled server")
-    ap.add_argument("--bind", default="0.0.0.0", help="interface to bind (default 0.0.0.0)")
-    ap.add_argument("--port", type=int, help=f"default {DEFAULT_PORT}, or the next free port")
+    global ALLOW_REMOTE_HOST_MGMT, TUNNEL
+    ap = argparse.ArgumentParser(description="NexShare: host-controlled file sharing with an automatic Cloudflare Tunnel")
+    ap.add_argument("--bind", default="0.0.0.0", help="interface to bind (default 0.0.0.0 = other devices on the LAN can connect)")
+    ap.add_argument("--local-only", action="store_true", help="bind to 127.0.0.1 only: this PC only, no LAN access")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to use (default {DEFAULT_PORT})")
+    ap.add_argument("--no-tunnel", action="store_true", help="do not start the Cloudflare public tunnel")
     ap.add_argument("--no-browser", action="store_true", help="do not open the browser on start")
     ap.add_argument("--add", action="append", default=[], metavar="PATH",
                     help="approve a file or folder at startup (repeatable)")
     ap.add_argument("--allow-remote-host", action="store_true",
-                    help="allow host-management requests from non-localhost (still needs token)")
+                    help="allow host-management from LAN clients (still needs token; never via the public tunnel)")
     args = ap.parse_args()
     ALLOW_REMOTE_HOST_MGMT = args.allow_remote_host
+    bind = "127.0.0.1" if args.local_only else args.bind
 
     for p in args.add:
         sid, err = add_share(p)
-        print(f"[startup] {'added' if sid else 'skipped'} {p}{'' if sid else ' - ' + err}")
+        say(f"[startup] {'added' if sid else 'skipped'} {p}{'' if sid else ' - ' + err}")
 
-    probes = ("127.0.0.1", "::1") if args.bind in ("0.0.0.0", "::", "") else (args.bind,)
-
-    def answering(port):
-        for addr in probes:
-            try:
-                socket.create_connection((addr, port), timeout=0.5).close()
-                return True
-            except OSError:
-                pass
-        return False
-
-    server = None
-    for port in ([args.port] if args.port is not None else range(DEFAULT_PORT, DEFAULT_PORT + 10)):
-        if not answering(port):
-            try:
-                server = Server((args.bind, port), Handler)
-                break
-            except OSError as e:
-                if e.errno not in (errno.EADDRINUSE, errno.EACCES, 10048, 10013):
-                    raise
-        print(f"Port {port} is already in use by another program.")
-    if not server:
-        sys.exit("ERROR: DRAGON SHARE did not start. Close the other server or use --port with a free number.")
-    args.port = server.server_address[1]
-    ips = local_ips()
-    print("=" * 60)
-    print(f" {APP_NAME} running on port {args.port}")
-    for ip in ips or ["<server-lan-ip>"]:
-        print(f" Clients open:  http://{ip}:{args.port}/")
-    print(f" Host token:    {TOKEN}")
-    print(" Host page: open http://localhost:%d/ and paste the token" % args.port)
-    print(" Security: LAN access is NOT authentication. Anyone on this network")
-    print("           who can reach the port can download approved items.")
-    print("=" * 60)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
-    if not args.no_browser:
-        host = "localhost" if probes[0] == "127.0.0.1" else args.bind
-        threading.Timer(0.5, webbrowser.open, (f"http://{host}:{args.port}/",)).start()
+    port = args.port
+    if port_answering(port):
+        sys.exit(f"ERROR: port {port} is already in use by another program (maybe an older NexShare window).\n"
+                 f"Close it, or start on another port:  python server.py --port 8790")
     try:
-        server.serve_forever()
+        server = Server((bind, port), Handler)
+    except OSError as e:
+        sys.exit(f"ERROR: could not open port {port} on {bind} ({e.strerror or e}).\n"
+                 f"Close the program using it, or start on another port:  python server.py --port 8790")
+
+    # cloudflared must reach us over loopback, or over the specific address we bound to
+    tunnel_target = "127.0.0.1" if bind in ("0.0.0.0", "::", "") else bind
+    TUNNEL = TunnelManager(f"http://{tunnel_target}:{port}", enabled=not args.no_tunnel)
+    atexit.register(TUNNEL.stop)  # safety net if the normal shutdown path is skipped
+
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    serve_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5},
+                                    name="http-server", daemon=True)
+    try:
+        serve_thread.start()  # local server first, then the tunnel
+        print_banner(port, local_ips(), tunnel_enabled=not args.no_tunnel)
+        TUNNEL.start()
+        if not args.no_browser:
+            threading.Timer(0.5, webbrowser.open, (f"http://localhost:{port}/",)).start()
+        while serve_thread.is_alive():
+            time.sleep(0.5)
     except KeyboardInterrupt:
-        print("\nshutting down")
+        say("\nShutting down NexShare...")
     finally:
+        TUNNEL.stop()
+        server.shutdown()
         server.server_close()
+        remove_url_file()
+        say("NexShare stopped.")
 
 
 if __name__ == "__main__":

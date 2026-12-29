@@ -1,101 +1,80 @@
+<!-- Copyright (c) 2026 NexShare. All rights reserved. -->
+
 # NexShare
+## One command for local server + Cloudflare public link
 
-Host-controlled file sharing over your local network. Run the server on a Windows or Kali Linux computer, choose what to share, and other devices download it from a web browser.
-
-## Features
-
-- Only files and folders approved by the host are reachable
-- Nested folder browsing, search, type filter, sorting, grid and list views
-- Preview for images, video, PDF and text files
-- Downloads with HTTP Range support, so they can resume
-- Favorites and copyable file links
-- Host panel to add, enable, disable and remove shared items
-
-NexShare does **not** support uploading from client devices.
-
-## Requirements
-
-- Python 3 (no third-party packages)
-- Tkinter, for the folder and file picker (on Kali: `sudo apt install python3-tk`)
-- A modern web browser
-
-## Project files
-
-| File | Purpose |
-|---|---|
-| `server.py` | Backend and HTTP server |
-| `server.html` | Web interface |
-| `start_windows.bat` | Windows launcher |
-| `start_kali.sh` | Kali Linux launcher |
-
-Keep all files in the same folder.
-
-## Quick start
-
-**Windows:** double-click `start_windows.bat`, or run:
-
+## Run it
 ```powershell
-py server.py
+python server.py
 ```
+That's it. The local server starts on port 8789, cloudflared is launched automatically, and the public
+`https://….trycloudflare.com` URL is printed, saved to `tunnel_url.txt`, and shown in the page.
+No second window, no copy/paste, no editing `valid_host()`.
 
-**Kali Linux:**
-
-```bash
-sh start_kali.sh
-```
-
-The browser opens automatically. If port 8789 is busy, the server uses the next free port (up to 8798) and prints the address.
-
-## Usage
-
-**Host (server computer)**
-
-1. Open `http://localhost:8789/`.
-2. Select the **Host** tab and paste the token printed in the terminal.
-3. Add files or folders with the picker, or type their paths.
-
-**Clients (other devices)**
-
-Open `http://<server-ip>:8789/` on the same network. The terminal shows the address. No token is needed to download.
-
-Press **Ctrl+C** in the terminal to stop the server.
-
-## Command-line options
-
-| Option | Description |
+Useful options:
+| Command | Effect |
 |---|---|
-| `--port N` | Use a specific port |
-| `--bind ADDRESS` | Interface to listen on (default `0.0.0.0`) |
-| `--add PATH` | Share a file or folder at startup (repeatable) |
-| `--no-browser` | Do not open the browser |
-| `--allow-remote-host` | Allow host controls from other devices (token still required) |
+| `python server.py` | LAN + public link (default) |
+| `python server.py --no-tunnel` | LAN only, no Cloudflare |
+| `python server.py --local-only` | this PC only (binds 127.0.0.1), no LAN, no public link |
+| `python server.py --port 8790` | use another port (the tunnel follows it) |
+| `python server.py --no-browser` | do not open the browser |
 
-## API
+Requirements: Python 3.x (standard library only, no pip packages), and `cloudflared`
+either at `C:\cloudflared\cloudflared.exe` or anywhere on PATH.
 
-| Method | Route | Access |
-|---|---|---|
-| GET | `/api/state` | Anyone on the network |
-| GET | `/api/browse/<id>` | Anyone on the network |
-| GET | `/api/file/<id>` | Anyone on the network |
-| POST | `/api/host/list`, `add`, `pick`, `toggle`, `remove`, `stop` | Host token |
+## What changed
+- **Tunnel manager.** Starts `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8789`, reads its
+  output, and captures the `trycloudflare.com` URL. Restarts it automatically after a drop with backoff
+  (3s, 6s, 12s … capped at 60s). Only one cloudflared process runs at a time.
+- **No stale URLs.** The URL is trusted and displayed only while cloudflared is connected. It is removed
+  on drop, on exit, and at startup.
+- **Host/Origin validation rewritten.** No hardcoded hostname. Accepts `localhost`, `127.0.0.1`/`::1`,
+  this PC's hostname and LAN addresses, and the one live tunnel hostname. Origin, when sent, must match
+  the same host and port (https only for the tunnel). Everything else is refused, which blocks DNS rebinding.
+- **Host controls are never available through the tunnel.** Cloudflare connects from 127.0.0.1, so the
+  old "is it localhost?" test would have passed for public visitors. Proxied requests (CF-Ray,
+  X-Forwarded-*, or the tunnel hostname) are now refused even with the correct token.
+- **Public visitors don't see LAN IP addresses** in `/api/state`.
+- **New endpoint `GET /api/tunnel`** returns `{status, url, retry_in}`. It contains no paths, tokens,
+  or error text.
+- **Frontend.** A "Public: …" indicator in the header, a "Public link" card with a Copy button, and a
+  toast when the link goes live or drops. The URL is never hardcoded.
+- **Port.** Default is 8789. If it's busy you get a clear error with the command to use another port
+  (the old code moved on to the next free port, up to 8798).
+- **Shutdown.** Ctrl+C stops the tunnel, closes the HTTP server, and removes `tunnel_url.txt`.
+- **Orphan protection.** Windows: cloudflared is placed in a Job Object set to kill it when Python exits,
+  including closed windows and crashes. Linux: the kernel is told to kill cloudflared if the server dies,
+  including `kill -9`. The Linux behavior was tested. The Windows Job Object code could not be run in the
+  test environment, so please confirm it on your PC: after closing the NexShare window, check that
+  `cloudflared.exe` is gone from Task Manager.
 
-## Security
+Preserved unchanged: all file-sharing routes, approved-item selection, opaque IDs, path-escape and
+symlink protections, CSRF protection via the custom token header, and the token-gated Host page.
 
-- Anyone who can reach the server can download enabled items.
-- Traffic is plain HTTP and is not encrypted. Use trusted networks only, and never expose the port to the internet.
-- Keep the host token private. It changes on every restart.
-- Clients use opaque IDs, and path traversal and links leading outside a share are blocked.
-
-## Troubleshooting
-
-| Problem | Solution |
+## Troubleshooting Cloudflare
+| Terminal says | Meaning / fix |
 |---|---|
-| `/api/state` returns "File not found" | Another server is on that port. Use the address NexShare prints. |
-| Page says it was opened as a file | Start the server and open the `http://` address. |
-| Other devices cannot connect | Check they are on the same network and allow Python through the firewall. |
-| Host controls are refused | Use `http://localhost` on the server computer with the current token. |
+| `cloudflared.exe not found` | Put it at `C:\cloudflared\cloudflared.exe` or add its folder to PATH. Local access still works. |
+| `no public URL from cloudflared within 60s` | Usually a network or firewall issue. The app retries automatically. |
+| `[cloudflared] … ERR …` | The line after `[cloudflared]` is cloudflared's own error text. Search for it. |
+| `RECONNECTING … Retrying in Ns` | Internet dropped or Cloudflare restarted the tunnel. Wait; it reconnects with a new URL. |
+| `port 8789 is already in use` | Close the old NexShare window, or run `python server.py --port 8790`. |
+| Public page shows "untrusted Host or Origin" | The link is from an old session. Copy the current link from the page. |
+| Host tab says "not available through the public link" | Host controls work only at `http://localhost:8789` on the server PC. |
 
-## Known limitations
+## Security considerations
+- The public link is a **Quick Tunnel**: experimental, with a random hostname that changes every
+  time. Anyone with the link can download every approved item while the tunnel is up. Approve only
+  what you want public, and stop sharing (or use `--no-tunnel`) when you're done.
+- Anyone on your LAN who can reach the port can also download approved items. LAN access is not
+  authentication.
+- The host token is printed once in the terminal. It is never sent to public responses and never
+  written to a file. Keep the terminal private.
+- Host controls require the token AND a direct local connection. The tunnel never grants them.
+- `tunnel_url.txt` contains only the current public URL. Delete it if you don't want that on disk.
+- Traffic between Cloudflare and your PC is encrypted, but Cloudflare can see the content of requests
+  passing through its edge.
 
-- Shared items are not saved between restarts.
-- Favorites stop working after a restart because item IDs change.
+---
+Copyright (c) 2026 NexShare. All rights reserved.
