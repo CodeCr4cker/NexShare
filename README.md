@@ -1,80 +1,128 @@
 <!-- Copyright (c) 2026 NexShare. All rights reserved. -->
 
 # NexShare
-## One command for local server + Cloudflare public link
 
-## Run it
+Host-controlled file sharing over your local network, with an optional public link through a Cloudflare Quick Tunnel. One command starts both.
+
+> **Note:** the public link is **on by default**. Anyone who has it can download every item you approve. Use `--no-tunnel` for LAN-only sharing.
+
+## Features
+
+- Only files and folders approved by the host can be reached
+- Nested folder browsing, search, type filter, sorting, grid and list views
+- Preview, download, favorites and copyable links
+- Token-protected Host page to add, enable, disable and remove items
+- Automatic public `https://….trycloudflare.com` link with reconnect
+
+Client devices cannot upload files.
+
+## Requirements
+
+- Python 3 (standard library only, no pip packages)
+- `cloudflared`, for the public link: at `C:\cloudflared\cloudflared.exe` or anywhere on PATH
+- Tkinter, for the file and folder picker (Kali: `sudo apt install python3-tk`)
+- A modern web browser
+
+## Project files
+
+| File | Purpose |
+|---|---|
+| `server.py` | Server and tunnel manager |
+| `server.html` | Web interface |
+| `start_windows.bat` | Windows launcher |
+| `start_kali.sh` | Kali Linux launcher |
+
+Keep these files in the same folder.
+
+## Quick start
+
+**Windows:** double-click `start_windows.bat`, or run:
+
 ```powershell
 python server.py
 ```
-That's it. The local server starts on port 8789, cloudflared is launched automatically, and the public
-`https://….trycloudflare.com` URL is printed, saved to `tunnel_url.txt`, and shown in the page.
-No second window, no copy/paste, no editing `valid_host()`.
 
-Useful options:
+**Kali Linux:**
+
+```bash
+sh start_kali.sh
+```
+
+The local server starts on port 8789 and the browser opens. The terminal shows the local addresses, the host token and, once connected, the public link. Without `cloudflared`, local sharing still works.
+
+Press **Ctrl+C** to stop.
+
+## How to share files
+
+1. On the server PC, open `http://localhost:8789`.
+2. Select the **Host** tab and paste the token from the terminal.
+3. Add files or folders with the picker, or type their paths.
+4. Give other people one of these links:
+   - **Same network:** `http://<server-ip>:8789`
+   - **Anywhere:** the public link shown in the terminal and on the page
+
+Downloading does not need a token.
+
+## Options
+
 | Command | Effect |
 |---|---|
-| `python server.py` | LAN + public link (default) |
-| `python server.py --no-tunnel` | LAN only, no Cloudflare |
-| `python server.py --local-only` | this PC only (binds 127.0.0.1), no LAN, no public link |
-| `python server.py --port 8790` | use another port (the tunnel follows it) |
-| `python server.py --no-browser` | do not open the browser |
+| `python server.py` | LAN and public link |
+| `python server.py --no-tunnel` | LAN only |
+| `python server.py --local-only` | This PC only (no LAN, no public link) |
+| `python server.py --port 8790` | Use another port (the tunnel follows it) |
+| `python server.py --no-browser` | Do not open the browser |
+| `python server.py --add PATH` | Share an item at startup (repeatable) |
+| `python server.py --bind ADDRESS` | Listen on a specific interface |
+| `python server.py --allow-remote-host` | Allow host controls from LAN devices with the token |
 
-Requirements: Python 3.x (standard library only, no pip packages), and `cloudflared`
-either at `C:\cloudflared\cloudflared.exe` or anywhere on PATH.
+On Kali, use `python3` in place of `python`. The launchers accept the same options.
 
-## What changed
-- **Tunnel manager.** Starts `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8789`, reads its
-  output, and captures the `trycloudflare.com` URL. Restarts it automatically after a drop with backoff
-  (3s, 6s, 12s … capped at 60s). Only one cloudflared process runs at a time.
-- **No stale URLs.** The URL is trusted and displayed only while cloudflared is connected. It is removed
-  on drop, on exit, and at startup.
-- **Host/Origin validation rewritten.** No hardcoded hostname. Accepts `localhost`, `127.0.0.1`/`::1`,
-  this PC's hostname and LAN addresses, and the one live tunnel hostname. Origin, when sent, must match
-  the same host and port (https only for the tunnel). Everything else is refused, which blocks DNS rebinding.
-- **Host controls are never available through the tunnel.** Cloudflare connects from 127.0.0.1, so the
-  old "is it localhost?" test would have passed for public visitors. Proxied requests (CF-Ray,
-  X-Forwarded-*, or the tunnel hostname) are now refused even with the correct token.
-- **Public visitors don't see LAN IP addresses** in `/api/state`.
-- **New endpoint `GET /api/tunnel`** returns `{status, url, retry_in}`. It contains no paths, tokens,
-  or error text.
-- **Frontend.** A "Public: …" indicator in the header, a "Public link" card with a Copy button, and a
-  toast when the link goes live or drops. The URL is never hardcoded.
-- **Port.** Default is 8789. If it's busy you get a clear error with the command to use another port
-  (the old code moved on to the next free port, up to 8798).
-- **Shutdown.** Ctrl+C stops the tunnel, closes the HTTP server, and removes `tunnel_url.txt`.
-- **Orphan protection.** Windows: cloudflared is placed in a Job Object set to kill it when Python exits,
-  including closed windows and crashes. Linux: the kernel is told to kill cloudflared if the server dies,
-  including `kill -9`. The Linux behavior was tested. The Windows Job Object code could not be run in the
-  test environment, so please confirm it on your PC: after closing the NexShare window, check that
-  `cloudflared.exe` is gone from Task Manager.
+## Public link
 
-Preserved unchanged: all file-sharing routes, approved-item selection, opaque IDs, path-escape and
-symlink protections, CSRF protection via the custom token header, and the token-gated Host page.
+- The address is random and changes each time the tunnel restarts.
+- After a drop, NexShare retries after 3, 6, 12 seconds and so on, up to 60 seconds.
+- The current link is saved in `tunnel_url.txt`, which is removed when the tunnel drops or NexShare shuts down normally.
 
-## Troubleshooting Cloudflare
-| Terminal says | Meaning / fix |
+## API
+
+| Method | Route | Access |
+|---|---|---|
+| GET | `/api/state` | Visitors |
+| GET | `/api/tunnel` | Visitors |
+| GET | `/api/browse/<id>` | Visitors |
+| GET | `/api/file/<id>` | Visitors |
+| POST | `/api/host/list`, `add`, `pick`, `toggle`, `remove`, `stop` | Host token, local connection by default |
+
+## Security
+
+- LAN and public access are **not** authentication. Approve only what you are willing to share.
+- Host controls are never available through the public link, even with the correct token.
+- Host and Origin headers are validated to block DNS rebinding.
+- Clients use opaque IDs. Path traversal and links leading outside a share are blocked.
+- Public visitors are not shown your LAN IP addresses.
+- LAN traffic is unencrypted HTTP. Cloudflare can see the content of requests sent through the public link.
+- With `--allow-remote-host`, the token travels over your network unencrypted.
+- Keep the terminal private: it shows the host token.
+- Quick Tunnels are experimental and not meant for production use.
+
+## Troubleshooting
+
+| Message | What to do |
 |---|---|
-| `cloudflared.exe not found` | Put it at `C:\cloudflared\cloudflared.exe` or add its folder to PATH. Local access still works. |
-| `no public URL from cloudflared within 60s` | Usually a network or firewall issue. The app retries automatically. |
-| `[cloudflared] … ERR …` | The line after `[cloudflared]` is cloudflared's own error text. Search for it. |
-| `RECONNECTING … Retrying in Ns` | Internet dropped or Cloudflare restarted the tunnel. Wait; it reconnects with a new URL. |
-| `port 8789 is already in use` | Close the old NexShare window, or run `python server.py --port 8790`. |
-| Public page shows "untrusted Host or Origin" | The link is from an old session. Copy the current link from the page. |
-| Host tab says "not available through the public link" | Host controls work only at `http://localhost:8789` on the server PC. |
+| `cloudflared.exe not found` | Install it in one of the locations under Requirements. |
+| `cloudflared gave no public URL within 60s` | Check your internet connection and firewall. NexShare retries. |
+| `[cloudflared] … ERR …` | Read cloudflared's error text on that line. |
+| `RECONNECTING` | Wait. The new link will be different. |
+| `port 8789 is already in use` | Close the old window, or use `--port 8790`. |
+| `untrusted Host or Origin` | Open `http://localhost:8789` or copy the current public link. |
+| `host controls are not available through the public link` | Use `http://localhost:8789` on the server PC. |
+| Other LAN devices cannot connect | Check they share the network and allow Python through the firewall. |
 
-## Security considerations
-- The public link is a **Quick Tunnel**: experimental, with a random hostname that changes every
-  time. Anyone with the link can download every approved item while the tunnel is up. Approve only
-  what you want public, and stop sharing (or use `--no-tunnel`) when you're done.
-- Anyone on your LAN who can reach the port can also download approved items. LAN access is not
-  authentication.
-- The host token is printed once in the terminal. It is never sent to public responses and never
-  written to a file. Keep the terminal private.
-- Host controls require the token AND a direct local connection. The tunnel never grants them.
-- `tunnel_url.txt` contains only the current public URL. Delete it if you don't want that on disk.
-- Traffic between Cloudflare and your PC is encrypted, but Cloudflare can see the content of requests
-  passing through its edge.
+## Known limitations
+
+- Shared items are not saved after a restart, and old favorites stop working.
+- The Windows cleanup that stops `cloudflared` when the window is closed is untested. Check Task Manager once after closing NexShare.
 
 ---
 Copyright (c) 2026 NexShare. All rights reserved.
