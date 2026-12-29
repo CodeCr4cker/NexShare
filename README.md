@@ -1,4 +1,4 @@
-<!-- Copyright (c) 2026 NexShare. All rights reserved. -->
+<!-- Copyright (c) 2026 NexShare. Developed and owned by Divyanshu Pandey. All rights reserved. https://i-am-divyanshu.netlify.app/ -->
 
 # NexShare
 
@@ -124,5 +124,9 @@ On Kali, use `python3` in place of `python`. The launchers accept the same optio
 - Shared items are not saved after a restart, and old favorites stop working.
 - The Windows cleanup that stops `cloudflared` when the window is closed is untested. Check Task Manager once after closing NexShare.
 
+## Developer
+
+NexShare is developed and owned by [Divyanshu Pandey](https://i-am-divyanshu.netlify.app/).
+
 ---
-Copyright (c) 2026 NexShare. All rights reserved.
+Copyright (c) 2026 NexShare. Developed and owned by Divyanshu Pandey. All rights reserved.

@@ -1,4 +1,5 @@
-# Copyright (c) 2026 NexShare. All rights reserved.
+# Copyright (c) 2026 NexShare. Developed and owned by Divyanshu Pandey. All rights reserved.
+# https://i-am-divyanshu.netlify.app/
 """
 NexShare - host-controlled LAN file sharing server.
 
@@ -1112,7 +1113,8 @@ def print_banner(port, ips, tunnel_enabled):
     say("")
     say("Press CTRL+C to stop NexShare.")
     say(bar)
-    say("Copyright (c) 2026 NexShare. All rights reserved.")
+    say("Copyright (c) 2026 NexShare. Developed and owned by Divyanshu Pandey. All rights reserved.")
+    say("https://i-am-divyanshu.netlify.app/")
 
 
 def main():
